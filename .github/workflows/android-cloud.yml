@@ -1,0 +1,134 @@
+name: Android Cloud (temporary session)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-cloud-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-cloud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check required secrets
+        shell: bash
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          ANDROID_VNC_PASSWORD: ${{ secrets.ANDROID_VNC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "$TAILSCALE_AUTH_KEY" ]] || { echo "Missing TAILSCALE_AUTH_KEY secret"; exit 1; }
+          [[ -n "$ANDROID_VNC_PASSWORD" ]] || { echo "Missing ANDROID_VNC_PASSWORD secret"; exit 1; }
+          if (( ${#ANDROID_VNC_PASSWORD} < 12 )); then
+            echo "ANDROID_VNC_PASSWORD must be at least 12 characters."; exit 1
+          fi
+
+      - name: Install screen and secure-network tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb x11vnc novnc websockify scrcpy x11-utils curl ca-certificates
+          curl -fsSL https://tailscale.com/install.sh | sh
+
+      - name: Start Android emulator and private browser session
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          ANDROID_VNC_PASSWORD: ${{ secrets.ANDROID_VNC_PASSWORD }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 2048M
+          heap-size: 512M
+          disk-size: 4G
+          emulator-options: >-
+            -no-window
+            -gpu swiftshader_indirect
+            -noaudio
+            -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+
+            export DISPLAY=:99
+            Xvfb "$DISPLAY" -screen 0 1280x800x24 -ac +extension RANDR >/tmp/xvfb.log 2>&1 &
+            XVFB_PID=$!
+            trap 'kill "$XVFB_PID" 2>/dev/null || true' EXIT
+            for i in $(seq 1 30); do
+              xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break
+              sleep 1
+            done
+            xdpyinfo -display "$DISPLAY" >/dev/null
+
+            adb wait-for-device
+            for i in $(seq 1 60); do
+              BOOTED="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+              [[ "$BOOTED" == "1" ]] && break
+              sleep 2
+            done
+            [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
+
+            mkdir -p "$HOME/.vnc"
+            x11vnc -storepasswd "$ANDROID_VNC_PASSWORD" "$HOME/.vnc/passwd" >/dev/null
+            chmod 600 "$HOME/.vnc/passwd"
+
+            scrcpy --no-audio --max-size=1280 --max-fps=30 \
+              --video-bit-rate=4M --window-title="Android Cloud" \
+              --window-x=0 --window-y=0 >/tmp/scrcpy.log 2>&1 &
+            SCRCPY_PID=$!
+
+            x11vnc -display "$DISPLAY" -localhost -forever -shared \
+              -rfbauth "$HOME/.vnc/passwd" -rfbport 5900 \
+              -noxdamage -repeat >/tmp/x11vnc.log 2>&1 &
+            X11VNC_PID=$!
+
+            websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 \
+              >/tmp/websockify.log 2>&1 &
+            WEBSOCKIFY_PID=$!
+
+            cleanup() {
+              kill "$SCRCPY_PID" "$X11VNC_PID" "$WEBSOCKIFY_PID" 2>/dev/null || true
+              sudo tailscale --socket=/run/tailscale/tailscaled.sock serve reset >/dev/null 2>&1 || true
+              sudo tailscale --socket=/run/tailscale/tailscaled.sock down >/dev/null 2>&1 || true
+            }
+            trap cleanup EXIT
+
+            sudo mkdir -p /run/tailscale
+            sudo tailscaled --state=/var/lib/tailscale/tailscaled.state \
+              --socket=/run/tailscale/tailscaled.sock >/tmp/tailscaled.log 2>&1 &
+            for i in $(seq 1 30); do
+              sudo tailscale --socket=/run/tailscale/tailscaled.sock status >/dev/null 2>&1 && break
+              sleep 1
+            done
+            sudo tailscale --socket=/run/tailscale/tailscaled.sock up \
+              --authkey="$TAILSCALE_AUTH_KEY" \
+              --hostname="android-cloud-${GITHUB_RUN_ID}" \
+              --accept-dns=false
+
+            sudo tailscale --socket=/run/tailscale/tailscaled.sock serve --bg 6080
+            echo ""
+            echo "=== PRIVATE ANDROID BROWSER SESSION ==="
+            sudo tailscale --socket=/run/tailscale/tailscaled.sock serve status
+            echo "Open the HTTPS ts.net address above on a device connected to the same Tailscale account."
+            echo "In noVNC, choose Connect and enter the VNC password stored in ANDROID_VNC_PASSWORD."
+            echo "Session ends automatically with this GitHub Actions job (45-minute job timeout)."
+            echo "========================================"
+
+            sleep 5
+            kill -0 "$SCRCPY_PID"
+            kill -0 "$X11VNC_PID"
+            kill -0 "$WEBSOCKIFY_PID"
+            curl --fail --silent http://127.0.0.1:6080/vnc.html >/dev/null
+
+            sleep 2400
